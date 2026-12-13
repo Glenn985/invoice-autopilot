@@ -1,0 +1,208 @@
+"""Inbox item lifecycle: received -> checked -> (approved -> in Xero) | rejected | blocked."""
+import json
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+
+from . import config, xero_auth
+from .extract import extract
+from .schema import ExtractedInvoice
+from .validate import Check, abn_digits, as_dicts, blocking, record_in_ledger, run_checks
+from .xero_client import bill_url, get_client, to_money
+
+TAX_TYPE = {"taxable": "INPUT", "gst_free": "EXEMPTEXPENSES"}  # AU tax rate codes
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def item_path(item_id: str) -> Path:
+    return config.INBOX_DIR / f"{item_id}.json"
+
+
+def pdf_path(item_id: str) -> Path:
+    return config.INBOX_DIR / f"{item_id}.pdf"
+
+
+def load(item_id: str) -> dict:
+    return json.loads(item_path(item_id).read_text())
+
+
+def save(item: dict) -> None:
+    item["updated_at"] = _now()
+    item_path(item["id"]).write_text(json.dumps(item, indent=2, default=str))
+
+
+def list_items() -> list[dict]:
+    items = [json.loads(p.read_text()) for p in config.INBOX_DIR.glob("*.json") if not p.name.endswith(".meta.json")]
+    return sorted(items, key=lambda i: i.get("created_at", ""), reverse=True)
+
+
+def _xero_ready() -> bool:
+    return config.MOCK_XERO or xero_auth.status()["connected"]
+
+
+# --------------------------------------------------------------------------- ingest
+def ingest(pdf_bytes: bytes, original_name: str) -> dict:
+    item_id = uuid.uuid4().hex[:10]
+    pdf_path(item_id).write_bytes(pdf_bytes)
+    (config.INBOX_DIR / f"{item_id}.meta.json").write_text(json.dumps({"original_name": original_name}))
+    item = {"id": item_id, "original_name": original_name, "created_at": _now(), "status": "processing"}
+    save(item)
+
+    try:
+        inv = extract(pdf_path(item_id))
+    except Exception as e:  # noqa: BLE001
+        item.update(status="error", error=f"Extraction failed: {e}")
+        save(item)
+        return item
+
+    checks = run_checks(inv, pdf_bytes, item_id)
+    contact = None
+    if _xero_ready():
+        try:
+            xc = get_client()
+            found = xc.find_contact(inv.supplier_name, inv.supplier_abn)
+            if found:
+                contact = {"id": found["ContactID"], "name": found["Name"], "matched": True}
+                same_abn = abn_digits(found.get("TaxNumber")) == abn_digits(inv.supplier_abn)
+                if inv.supplier_abn and found.get("TaxNumber") and not same_abn:
+                    checks.append(Check("Supplier ABN vs Xero", "fail",
+                                        f"Xero has ABN {found.get('TaxNumber')} for {found['Name']}, invoice shows {inv.supplier_abn}. Possible fraud or typo."))
+                else:
+                    checks.append(Check("Supplier in Xero", "pass", f"Matched existing contact '{found['Name']}'."))
+                dup = xc.find_duplicate_bill(found["ContactID"], inv.invoice_number)
+                checks.append(Check("Duplicate (Xero)", "fail" if dup else "pass",
+                                    f"Bill {inv.invoice_number} already exists in Xero ({dup.get('Status')})." if dup
+                                    else "No existing bill with this number for this supplier."))
+            else:
+                contact = {"id": None, "name": inv.supplier_name, "matched": False}
+                checks.append(Check("Supplier in Xero", "warn",
+                                    f"No contact matches '{inv.supplier_name}'. A new supplier will be created on approval."))
+        except xero_auth.NotConnected:
+            checks.append(Check("Xero", "warn", "Not connected to Xero; Xero duplicate check skipped."))
+        except Exception as e:  # noqa: BLE001
+            checks.append(Check("Xero", "warn", f"Xero lookup failed: {e}"))
+    else:
+        checks.append(Check("Xero", "warn", "Not connected to Xero; Xero duplicate check skipped."))
+
+    item.update(
+        extracted=inv.model_dump(),
+        checks=as_dicts(checks),
+        contact=contact,
+        status="blocked" if blocking(checks) else "pending",
+    )
+    save(item)
+    notify_slack(item)
+    return item
+
+
+# --------------------------------------------------------------------------- approve / reject
+def build_bill(inv: ExtractedInvoice, contact_id: str) -> dict:
+    lines = []
+    for li in inv.line_items:
+        lines.append({
+            "Description": li.description,
+            "Quantity": li.quantity,
+            "UnitAmount": to_money(li.unit_price),
+            "LineAmount": to_money(li.line_total),
+            "AccountCode": config.XERO_DEFAULT_ACCOUNT_CODE,
+            "TaxType": TAX_TYPE[li.gst_treatment],
+        })
+    bill = {
+        "Type": "ACCPAY",
+        "Contact": {"ContactID": contact_id},
+        "InvoiceNumber": inv.invoice_number,  # shown as "Reference" on bills in Xero
+        "Date": inv.invoice_date,
+        "LineAmountTypes": "Inclusive" if inv.amounts_include_gst else "Exclusive",
+        "LineItems": lines,
+        "Status": "DRAFT",
+        "CurrencyCode": inv.currency.upper(),
+    }
+    if inv.due_date:
+        bill["DueDate"] = inv.due_date
+    return bill
+
+
+def approve(item_id: str, approver: str = "local-ui") -> dict:
+    item = load(item_id)
+    if item["status"] != "pending":
+        raise RuntimeError(f"Item is {item['status']}, only pending items can be approved.")
+    inv = ExtractedInvoice.model_validate(item["extracted"])
+    xc = get_client()
+
+    contact = item.get("contact") or {}
+    if not contact.get("id"):
+        found = xc.find_contact(inv.supplier_name, inv.supplier_abn)
+        c = found or xc.create_contact(inv.supplier_name, inv.supplier_abn, inv.supplier_email)
+        contact = {"id": c["ContactID"], "name": c["Name"], "matched": bool(found), "created": not found}
+
+    # re-check right before writing, in case it was entered meanwhile
+    if xc.find_duplicate_bill(contact["id"], inv.invoice_number):
+        item.update(status="blocked")
+        item["checks"].append({"name": "Duplicate (Xero)", "status": "fail",
+                               "detail": "Appeared in Xero after the item was checked."})
+        save(item)
+        raise RuntimeError("Duplicate found in Xero at approval time; blocked.")
+
+    bill = xc.create_draft_bill(build_bill(inv, contact["id"]))
+    fname = Path(item["original_name"]).name or f"{inv.invoice_number}.pdf"
+    xc.attach_pdf(bill["InvoiceID"], fname, pdf_path(item_id).read_bytes())
+    record_in_ledger(inv, pdf_path(item_id).read_bytes(), item_id)
+
+    note = None
+    if "Total" in bill and abs(Decimal(str(bill["Total"])) - Decimal(str(inv.total))) > Decimal("0.01"):
+        note = f"Xero total {bill['Total']} differs from invoice total {inv.total}; check rounding before approving in Xero."
+
+    item.update(
+        status="approved",
+        contact=contact,
+        approved_by=approver,
+        approved_at=_now(),
+        xero={"invoice_id": bill["InvoiceID"], "url": bill_url(bill["InvoiceID"]), "total": bill.get("Total"), "note": note},
+    )
+    save(item)
+    return item
+
+
+def reject(item_id: str, reason: str = "", who: str = "local-ui") -> dict:
+    item = load(item_id)
+    item.update(status="rejected", rejected_by=who, rejected_at=_now(), reject_reason=reason)
+    save(item)
+    return item
+
+
+# --------------------------------------------------------------------------- slack
+def notify_slack(item: dict) -> None:
+    if not config.SLACK_WEBHOOK_URL or "extracted" not in item:
+        return
+    e = item["extracted"]
+    fails = [c for c in item["checks"] if c["status"] == "fail"]
+    warns = [c for c in item["checks"] if c["status"] == "warn"]
+    head = ":no_entry: *Blocked*" if fails else ":inbox_tray: *Bill needs approval*"
+    lines = [f"{head}: {e['supplier_name']} · {e['invoice_number']} · *${e['total']:,.2f}* inc GST"]
+    for c in fails:
+        lines.append(f":x: {c['name']}: {c['detail']}")
+    for c in warns:
+        lines.append(f":warning: {c['name']}: {c['detail']}")
+    if not fails:
+        lines.append(f":white_check_mark: {sum(c['status'] == 'pass' for c in item['checks'])} checks passed")
+    url = f"{config.PUBLIC_BASE_URL}/review/{item['id']}"
+    payload = {
+        "text": lines[0],
+        "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}},
+            {"type": "actions", "elements": [
+                {"type": "button", "text": {"type": "plain_text", "text": "Review & approve"}, "url": url,
+                 **({} if fails else {"style": "primary"})},
+            ]},
+        ],
+    }
+    try:
+        httpx.post(config.SLACK_WEBHOOK_URL, json=payload, timeout=10)
+    except Exception:  # noqa: BLE001 - notification is best-effort
+        pass

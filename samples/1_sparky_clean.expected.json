@@ -1,0 +1,39 @@
+{
+  "supplier_name": "Sparky Electrical Supplies Pty Ltd",
+  "supplier_abn": "29 718 074 562",
+  "supplier_email": "accounts@sparkysupplies.example",
+  "invoice_number": "INV-10482",
+  "invoice_date": "2026-12-01",
+  "due_date": "2026-12-31",
+  "is_tax_invoice": true,
+  "amounts_include_gst": false,
+  "line_items": [
+    {
+      "description": "TPS cable 2.5mm twin & earth, 100m roll",
+      "quantity": 2,
+      "unit_price": 189.0,
+      "line_total": 378.0,
+      "gst_treatment": "taxable"
+    },
+    {
+      "description": "Double power point, white, 10A",
+      "quantity": 10,
+      "unit_price": 14.5,
+      "line_total": 145.0,
+      "gst_treatment": "taxable"
+    },
+    {
+      "description": "RCD safety switch, 2-pole 40A 30mA",
+      "quantity": 3,
+      "unit_price": 68.9,
+      "line_total": 206.7,
+      "gst_treatment": "taxable"
+    }
+  ],
+  "subtotal": 729.7,
+  "gst_total": 72.97,
+  "total": 802.67,
+  "currency": "AUD",
+  "confidence": "high",
+  "extraction_notes": ""
+}

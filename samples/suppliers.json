@@ -1,0 +1,17 @@
+[
+  {
+    "name": "Sparky Electrical Supplies Pty Ltd",
+    "abn": "29718074562",
+    "email": "accounts@sparkysupplies.example"
+  },
+  {
+    "name": "Coastal Plumbing Wholesale",
+    "abn": "40096569489",
+    "email": "ar@coastalplumbing.example"
+  },
+  {
+    "name": "Metro Timber & Hardware",
+    "abn": "55684405701",
+    "email": "invoices@metrotimber.example"
+  }
+]

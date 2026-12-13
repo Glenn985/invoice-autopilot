@@ -1,0 +1,39 @@
+{
+  "supplier_name": "Coastal Plumbing Wholesale",
+  "supplier_abn": "40 096 569 489",
+  "supplier_email": "ar@coastalplumbing.example",
+  "invoice_number": "CPW-55821",
+  "invoice_date": "2026-12-03",
+  "due_date": "2026-12-17",
+  "is_tax_invoice": true,
+  "amounts_include_gst": true,
+  "line_items": [
+    {
+      "description": "Copper pipe 15mm type B, 6m length",
+      "quantity": 8,
+      "unit_price": 42.9,
+      "line_total": 343.2,
+      "gst_treatment": "taxable"
+    },
+    {
+      "description": "Hot water tempering valve 15mm",
+      "quantity": 1,
+      "unit_price": 187.0,
+      "line_total": 187.0,
+      "gst_treatment": "taxable"
+    },
+    {
+      "description": "Bottled drinking water 24 x 600ml (site)",
+      "quantity": 2,
+      "unit_price": 15.5,
+      "line_total": 31.0,
+      "gst_treatment": "gst_free"
+    }
+  ],
+  "subtotal": 561.2,
+  "gst_total": 48.2,
+  "total": 561.2,
+  "currency": "AUD",
+  "confidence": "high",
+  "extraction_notes": ""
+}

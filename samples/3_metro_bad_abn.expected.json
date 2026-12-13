@@ -1,0 +1,32 @@
+{
+  "supplier_name": "Metro Timber & Hardware",
+  "supplier_abn": "55 684 405 710",
+  "supplier_email": "invoices@metrotimber.example",
+  "invoice_number": "MTH-2291",
+  "invoice_date": "2026-12-05",
+  "due_date": "2027-01-05",
+  "is_tax_invoice": true,
+  "amounts_include_gst": false,
+  "line_items": [
+    {
+      "description": "Treated pine 90x45 H3, 5.4m",
+      "quantity": 24,
+      "unit_price": 12.8,
+      "line_total": 307.2,
+      "gst_treatment": "taxable"
+    },
+    {
+      "description": "Decking screws 10g x 50mm, box 500",
+      "quantity": 4,
+      "unit_price": 38.5,
+      "line_total": 154.0,
+      "gst_treatment": "taxable"
+    }
+  ],
+  "subtotal": 461.2,
+  "gst_total": 46.12,
+  "total": 507.32,
+  "currency": "AUD",
+  "confidence": "high",
+  "extraction_notes": ""
+}
