@@ -84,6 +84,8 @@ Draft bills appear in Xero under **Purchases → Bills to pay → Draft**.
 
 ## What I learned
 
+Full write-up, including the incident where an AI agent got my browser blocked by Xero: **[Security: what I learned](docs/SECURITY_LEARNINGS.md)**
+
 - How OAuth 2.0 actually works: authorisation codes, client secrets, redirect URIs, and refresh-token rotation.
 - Getting reliable structured data out of an AI model with a strict schema, and why the model should never be the final check.
 - Writing deterministic guardrails for financial data (ABN checksum, GST maths, duplicate detection).
