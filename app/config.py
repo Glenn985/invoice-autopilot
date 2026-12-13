@@ -44,4 +44,6 @@ SLACK_WEBHOOK_URL = env("SLACK_WEBHOOK_URL")
 PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
 
 MOCK_XERO = env("MOCK_XERO") == "1"
-MOCK_CLAUDE = env("MOCK_CLAUDE") == "1"
+# MOCK_LLM=1: read the answer key next to the sample PDFs instead of calling an AI model.
+# (MOCK_CLAUDE is the old name, still accepted.)
+MOCK_LLM = env("MOCK_LLM") == "1" or env("MOCK_CLAUDE") == "1"
