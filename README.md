@@ -1,77 +1,101 @@
-# Invoice Autopilot (Xero AU)
+# Invoice Autopilot (Xero, Australia)
 
-Supplier PDF → Claude extracts → Python checks (ABN, GST, totals, duplicates) → human approves → **Draft Bill in Xero with the PDF attached**.
+![tests](https://github.com/Glenn985/invoice-autopilot/actions/workflows/tests.yml/badge.svg)
+
+**Supplier invoice PDF → AI reads it → plain-Python checks (ABN, GST, totals, duplicates) → a human approves → Draft Bill in Xero with the PDF attached.**
+
+Built as a weekend project to learn Xero's API, OAuth 2.0 and safe AI data extraction for Australian bookkeeping.
+
+![Draft bill created in Xero by the app, with the supplier PDF attached](docs/xero-draft-bill.png)
+
+## How it works
+
+```
+ PDF ──► AI extraction ──► Validation (code, not AI) ──► Review screen ──► Xero API
+         (strict schema)     ABN checksum                 Approve / Reject   draft bill
+                             GST = 10% (incl/excl,                           + PDF attachment
+                             GST-free lines)
+                             lines = subtotal = total
+                             duplicates (local + Xero)
+```
+
+The AI only **reads**. Every number it returns is re-checked in plain Python, and any failed check blocks approval. Nothing is written to Xero until a person clicks **Approve**, and bills are always created as **drafts**.
+
+| Sample | What it tests | Result |
+|---|---|---|
+| `1_sparky_clean.pdf` | Normal GST-exclusive invoice | ✅ Passes → draft bill in Xero |
+| `2_coastal_mixed_gst.pdf` | GST-inclusive, with one GST-free line | ✅ Passes, GST-free line → `EXEMPTEXPENSES` |
+| `3_metro_bad_abn.pdf` | ABN typo on the invoice | ⛔ Blocked: fails ATO checksum and doesn't match Xero |
+| `1_sparky_clean.pdf` again | Resent invoice | ⛔ Blocked as a duplicate |
+
+## Project layout
 
 ```
 app/
-  xero_auth.py    OAuth 2.0 + rotation-safe auto refresh (tokens in data/tokens.json, chmod 600)
-  xero_client.py  contacts, duplicate lookup, draft bill, attachment (+ MockXero for offline)
-  schema.py       Pydantic schema Claude fills via Structured Outputs
-  extract.py      PDF -> ExtractedInvoice (claude messages.parse, output_format=Pydantic)
-  validate.py     ABN checksum, GST 10% (incl/excl, GST-free lines), totals, dates, duplicates
-  pipeline.py     ingest / approve / reject, Slack notification
-  main.py         FastAPI: /login /callback, inbox, review + approve UI
-make_samples.py   3 fictional AU tax invoices + answer keys
-seed.py           create sample suppliers in Xero via the API
-process.py        CLI: run PDFs through extraction + checks
-tests/            12 tests incl. a full mock end-to-end run
+  xero_auth.py    OAuth 2.0 with rotation-safe automatic token refresh
+  xero_client.py  Xero API: contacts, duplicate lookup, draft bill, attachment (+ MockXero)
+  schema.py       Pydantic schema the AI fills via structured outputs
+  extract.py      PDF -> ExtractedInvoice (OpenAI by default, Claude optional)
+  validate.py     ABN checksum, GST maths, totals, dates, duplicates
+  pipeline.py     ingest / approve / reject, optional Slack notification
+  main.py         FastAPI web app: connect Xero, inbox, review + approve
+make_samples.py   generates the 3 fictional sample invoices + answer keys
+seed.py           creates the sample suppliers in Xero via the API
+process.py        command-line: run PDFs through extraction + checks
+tests/            12 tests, including a full offline end-to-end run
 ```
 
-## 1. Install
+## Quick start
 
 ```bash
-python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env
 ```
 
-## 2. Try it offline first (no keys needed, 2 minutes)
+### Try it offline (no keys needed)
 
 ```bash
-pytest -q                                   # 12 passed
-MOCK_XERO=1 MOCK_CLAUDE=1 python seed.py
-MOCK_XERO=1 MOCK_CLAUDE=1 uvicorn app.main:app --port 8000
+pytest -q                                            # 12 passed
+MOCK_XERO=1 MOCK_LLM=1 python seed.py
+MOCK_XERO=1 MOCK_LLM=1 uvicorn app.main:app --port 8000
 ```
-Open http://localhost:8000, upload the PDFs in `samples/`. (Windows PowerShell: `$env:MOCK_XERO=1; $env:MOCK_CLAUDE=1; uvicorn ...`)
-Before going live, delete `data/mock_xero.json`, `data/ledger.json` and `data/inbox/`.
+Open http://localhost:8000 and upload the PDFs from `samples/`.
 
-## 3. Go live
+### Run it against Xero
 
-1. **Xero app** (already created: *Invoice Autopilot Dev*). On its Configuration page, *Generate a secret*, then put the Client ID and secret into `.env`.
-   Redirect URI must be exactly `http://localhost:8000/callback`.
-2. **Demo Company**: in Xero, org switcher → *Try the Demo Company* (country: Australia).
-3. **Claude**: add `ANTHROPIC_API_KEY` to `.env`.
-4. Run `uvicorn app.main:app --port 8000`, open http://localhost:8000 → **Connect Xero** → tick *Demo Company (AU)* on the consent screen.
-5. `python seed.py` creates Sparky + Metro as suppliers (Coastal is left out on purpose so the demo shows a new supplier being created).
-6. Upload the 3 samples. Expected:
-   | PDF | Result |
-   |---|---|
-   | 1_sparky_clean | ✅ pending → approve → Draft Bill + PDF in Xero |
-   | 2_coastal_mixed_gst | ✅ GST-inclusive, GST-free water line → `EXEMPTEXPENSES`, new supplier created |
-   | 3_metro_bad_abn | ⛔ blocked: ABN checksum fails *and* differs from the ABN on file in Xero |
-   | 1_sparky_clean again | ⛔ blocked: duplicate (local ledger + Xero lookup) |
+1. Create an app at **developer.xero.com → My Apps → New app**: *Multiple organisations → Web app (standard OAuth 2.0)*.
+   Company URL `https://localhost:8000`, redirect URI `http://localhost:8000/callback`. Generate a client secret.
+2. Fill in `.env`: `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET`, `OPENAI_API_KEY`.
+   Optionally set `XERO_TENANT_ID` to lock the app to one organisation.
+3. `uvicorn app.main:app --port 8000`, open http://localhost:8000 → **Connect Xero**, then pick a **test** organisation (e.g. Demo Company).
+4. `python seed.py`, then upload the samples.
 
-Bills land under **Business → Bills to pay → Draft**. Default expense account is `429` (General Expenses); change `XERO_DEFAULT_ACCOUNT_CODE` if needed.
+Draft bills appear in Xero under **Purchases → Bills to pay → Draft**.
 
-## Slack
+## Design notes
 
-Set `SLACK_WEBHOOK_URL` (Slack → *Incoming Webhooks*) and each processed invoice posts a summary + **Review & approve** button linking to the review page.
-For phone approvals, expose the app with `ngrok http 8000` and set `PUBLIC_BASE_URL` to the ngrok URL.
-In-Slack Approve/Reject buttons need a Slack *app* with Interactivity (a webhook can't receive clicks). That's the next upgrade: add a `/slack/actions` endpoint that calls `pipeline.approve()`.
+- **Scopes:** Xero apps created on or after 2 March 2026 must use granular scopes, so the app requests `accounting.invoices`, `accounting.contacts`, `accounting.attachments`, `accounting.settings.read` and `offline_access`.
+- **Tokens:** access tokens last 30 minutes. Xero rotates the refresh token on every refresh, so the new one is saved atomically before it's used (`data/tokens.json`, file mode 600, git-ignored).
+- **Money maths** uses `Decimal`, never floats. GST tolerance allows a cent of rounding per line.
+- **Duplicates** are caught three ways: the same PDF file (SHA-256), the same supplier + invoice number in the app's records, and an existing bill in Xero. The Xero check runs on upload and again just before the bill is created.
+- **Rate limits:** HTTP 429 responses are retried, honouring `Retry-After`.
+- **Xero's rules:** Xero data is never used to train AI models (only the supplier PDF is sent to the model), and Xero's web interface is never automated. Everything goes through the API.
 
-## Notes
+## What I learned
 
-- Scopes: new Xero apps (created on/after 2 Mar 2026) only accept granular scopes, so we request `accounting.invoices accounting.contacts accounting.attachments accounting.settings.read` + `offline_access`.
-- Xero rotates refresh tokens on every refresh; the new one is written atomically before use. If you're ever locked out, delete `data/tokens.json` and reconnect.
-- Free Starter tier: 5 connected orgs, 1,000 calls/day/org. Plenty for the build and first pilots.
-- Xero data must not be used to train AI models (you agreed to this). Claude only reads the *supplier PDF* here, so that's fine. Don't automate Xero's web UI; everything goes through the API.
-- `data/` holds tokens and invoices: it's git-ignored. Keep it that way.
+- How OAuth 2.0 actually works: authorisation codes, client secrets, redirect URIs, and refresh-token rotation.
+- Getting reliable structured data out of an AI model with a strict schema, and why the model should never be the final check.
+- Writing deterministic guardrails for financial data (ABN checksum, GST maths, duplicate detection).
+- Working with a real accounting API: contacts, bills, tax types, attachments, and its limits (e.g. Xero doesn't allow bank reconciliation through the API).
 
-## 90-second Loom script
+## Not built yet
 
-1. (0–10s) "Tradies spend hours keying supplier bills into Xero. Watch this."
-2. (10–30s) Drop `1_sparky_clean.pdf`: fields extracted, every check green, supplier matched.
-3. (30–45s) Approve → open the bill in Xero → show the PDF attached.
-4. (45–65s) Drop `3_metro_bad_abn.pdf` → blocked: ABN typo + doesn't match Xero. "This is how invoice fraud gets caught."
-5. (65–80s) Re-send Sparky → blocked as duplicate. "No double payments."
-6. (80–90s) "Every bill still gets a human yes. Setup takes a day. Want it for your business?"
+- Splitting lines across expense accounts and job/tracking categories
+- Supplier price-change alerts
+- Safe retries for timeouts (idempotency keys) and partial failures (bill created, attachment failed)
+- Approve/Reject buttons inside Slack (currently a link to the review page)
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). Sample invoices, businesses and ABNs are fictional.
