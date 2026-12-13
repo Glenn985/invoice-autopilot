@@ -13,7 +13,7 @@ Dates on Australian invoices are DD/MM/YYYY; return them as YYYY-MM-DD."""
 
 
 def extract(pdf_path: Path) -> ExtractedInvoice:
-    if config.MOCK_CLAUDE:
+    if config.MOCK_LLM:
         return _mock(pdf_path)
     if config.LLM_PROVIDER == "anthropic":
         return _anthropic(pdf_path)

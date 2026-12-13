@@ -1,4 +1,4 @@
-"""Full flow against MockXero + MOCK_CLAUDE (answer-key extraction)."""
+"""Full flow against MockXero + MOCK_LLM (answer-key extraction)."""
 import importlib
 import json
 import os
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MOCK_XERO", "1")
-    monkeypatch.setenv("MOCK_CLAUDE", "1")
+    monkeypatch.setenv("MOCK_LLM", "1")
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
     from app import config
     importlib.reload(config)
