@@ -33,7 +33,7 @@ def page(title: str, body: str) -> HTMLResponse:
     st = xero_auth.status() if not config.MOCK_XERO else {"connected": True, "tenant_name": "MOCK Xero"}
     conn = (f"Xero: <b>{escape(st.get('tenant_name') or '')}</b> <a href='/logout'>disconnect</a>"
             if st["connected"] else "<a href='/login'>Connect Xero →</a>")
-    modes = " · ".join(m for m, on in (("MOCK_XERO", config.MOCK_XERO), ("MOCK_CLAUDE", config.MOCK_CLAUDE)) if on)
+    modes = " · ".join(m for m, on in (("MOCK_XERO", config.MOCK_XERO), ("MOCK_LLM", config.MOCK_LLM)) if on)
     return HTMLResponse(f"""<!doctype html><html><head><meta charset=utf-8><title>{escape(title)}</title>
 <style>{CSS}</style></head><body><header><div><b>Invoice Autopilot</b> <span style="opacity:.6">{modes}</span>
 <a href="/">Inbox</a></div><div>{conn}</div></header><main>{body}</main></body></html>""")
@@ -82,7 +82,7 @@ def inbox():
 <div class=card><h2 style="margin-top:0">Drop in a supplier invoice</h2>
 <form action="/upload" method="post" enctype="multipart/form-data">
 <input type=file name=file accept="application/pdf" required> <button class="btn pri">Process invoice</button></form>
-<p class=muted>Claude reads the PDF, then ABN, GST, totals and duplicates are checked in plain Python before anyone can approve it.</p></div>
+<p class=muted>AI reads the PDF, then ABN, GST, totals and duplicates are checked in plain Python before anyone can approve it.</p></div>
 <div class=card><table><tr><th>Status</th><th>Supplier</th><th>Invoice</th><th class=num>Total</th><th>Received (UTC)</th></tr>{rows}</table></div>""")
 
 

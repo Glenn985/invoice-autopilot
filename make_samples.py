@@ -4,7 +4,7 @@
   2_coastal_mixed_gst.pdf GST-inclusive, one GST-free line     -> should pass (tests GST-free maths)
   3_metro_bad_abn.pdf     ABN has a typo                        -> should be BLOCKED
 
-Also writes <name>.expected.json (answer key, used by tests and MOCK_CLAUDE)
+Also writes <name>.expected.json (answer key, used by tests and MOCK_LLM)
 and suppliers.json (correct supplier details for seed.py).
 
 All businesses, addresses and ABNs are invented. ABNs are generated to pass

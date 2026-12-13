@@ -1,4 +1,4 @@
-"""Pydantic schema Claude fills in via Structured Outputs."""
+"""Pydantic schema the AI model fills in via Structured Outputs."""
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
