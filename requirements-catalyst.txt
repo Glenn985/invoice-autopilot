@@ -1,0 +1,11 @@
+# What the app needs at runtime on Zoho Catalyst (no test or sample-making tools).
+# scripts/build_catalyst.sh bundles these into the build folder.
+openai>=2.0
+anthropic>=0.75  # only used if LLM_PROVIDER=anthropic
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27
+pydantic>=2.6
+python-dotenv>=1.0
+python-multipart>=0.0.9
+zcatalyst-sdk>=1.6  # Catalyst Stratus storage

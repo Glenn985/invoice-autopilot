@@ -15,14 +15,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("MOCK_XERO", "1")
     monkeypatch.setenv("MOCK_LLM", "1")
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
+    monkeypatch.setenv("ABN_LOOKUP_GUID", "")  # never call the real register from tests
     from app import config
     importlib.reload(config)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "inbox")
-    monkeypatch.setattr(config, "LEDGER_FILE", tmp_path / "ledger.json")
-    (tmp_path / "inbox").mkdir()
-    from app import xero_client, extract, validate, pipeline
-    for m in (xero_client, extract, validate, pipeline):
+    from app import abn_lookup, xero_client, extract, validate, pipeline
+    for m in (xero_client, extract, validate, abn_lookup, pipeline):
         importlib.reload(m)
     monkeypatch.setattr(xero_client.MockXero, "path", tmp_path / "mock_xero.json")
     # seed Sparky + Metro like seed.py does

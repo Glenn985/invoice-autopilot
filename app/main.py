@@ -1,15 +1,63 @@
 """FastAPI app: Xero connect, upload, review/approve UI.
 
 Run:  uvicorn app.main:app --reload --port 8000
+On Zoho Catalyst AppSail: python3 serve.py (see docs/deploy-catalyst.md)
 """
+import threading
+import time
+from contextlib import asynccontextmanager
 from html import escape
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
-from . import config, pipeline, xero_auth
+from . import config, gmail, pipeline, security, store, xero_auth
 
-app = FastAPI(title="Invoice Autopilot")
+# On a laptop the app stays up, so a timer checks Gmail. On Catalyst the app sleeps when nobody
+# uses it, so Gmail is checked when the inbox is opened or when a scheduler calls /tasks/gmail-check.
+GMAIL_TIMER = config.GMAIL_POLL_MINUTES > 0 and not config.ON_CATALYST
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    stop = threading.Event()
+    if GMAIL_TIMER:
+        threading.Thread(target=gmail.run_forever, args=(stop,), daemon=True).start()
+    yield
+    stop.set()
+
+
+app = FastAPI(title="Invoice Autopilot", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+OPEN_PATHS = {"/healthz"}  # no password needed
+TASK_PATHS = {"/tasks/gmail-check"}  # X-Task-Token instead of the password
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    store.catalyst_headers.set(dict(request.headers))  # lets Stratus storage act for this request
+    path = request.url.path
+    if path in OPEN_PATHS:
+        return await call_next(request)
+    if path in TASK_PATHS:
+        if not security.task_token_ok(request.headers.get("x-task-token")):
+            return PlainTextResponse("Missing or wrong X-Task-Token.", status_code=401)
+        return await call_next(request)
+    if security.password_required():
+        if not config.APP_PASSWORD:
+            return PlainTextResponse("This app is on the internet but has no APP_PASSWORD set, so it is locked. "
+                                     "Set APP_PASSWORD in the hosting settings and restart.", status_code=503)
+        if not security.credentials_ok(request.headers.get("authorization")):
+            return PlainTextResponse("Sign in to use Invoice Autopilot.", status_code=401,
+                                     headers={"WWW-Authenticate": 'Basic realm="Invoice Autopilot", charset="UTF-8"'})
+    if request.method == "POST" and security.cross_site(request.headers):
+        return PlainTextResponse("Refused: this form was sent from another website.", status_code=403)
+    return await call_next(request)
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
 
 CSS = """
 *{box-sizing:border-box}body{font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f4f6f9;color:#1c2430}
@@ -68,9 +116,78 @@ def status():
     return xero_auth.status()
 
 
+# ------------------------------------------------------------------ gmail
+def gmail_error(ex: Exception) -> HTMLResponse:
+    return page("Gmail", f"<div class=card>{pill('error')} {escape(str(ex))}<p><a href='/'>Back</a></p></div>")
+
+
+@app.get("/gmail/login")
+def gmail_login():
+    try:
+        return RedirectResponse(gmail.authorize_url())
+    except RuntimeError as ex:
+        return gmail_error(ex)
+
+
+@app.get("/gmail/callback")
+def gmail_callback(code: str = "", state: str = "", error: str = ""):
+    try:
+        if error:
+            raise RuntimeError(f"Google returned: {error}")
+        gmail.handle_callback(code, state)
+    except Exception as ex:  # noqa: BLE001
+        return gmail_error(ex)
+    return RedirectResponse("/")
+
+
+@app.post("/gmail/check")
+def gmail_check():
+    store.spawn(gmail.check_now)  # in the background: reading several PDFs can pass Catalyst's 30 s limit
+    return RedirectResponse("/", status_code=303)
+
+
+@app.api_route("/tasks/gmail-check", methods=["GET", "POST"])
+def task_gmail_check():
+    """For a scheduler (e.g. a Catalyst cron), so emailed invoices arrive even when nobody opens the app."""
+    started = gmail.check_if_due()
+    return JSONResponse({"started": started}, status_code=202 if started else 200)
+
+
+@app.post("/gmail/disconnect")
+def gmail_disconnect():
+    gmail.disconnect()
+    return RedirectResponse("/", status_code=303)
+
+
+def gmail_card() -> str:
+    st = gmail.status()
+    if not st["connected"]:
+        return ("<div class=card><h2 style='margin-top:0'>Invoices from email</h2>"
+                "<a class='btn pri' href='/gmail/login'>Connect Gmail</a>"
+                "<p class=muted>Read-only. Invoices found in email still wait here for your approval.</p></div>")
+    if config.GMAIL_POLL_MINUTES <= 0:
+        every = "Checked only when you click"
+    elif GMAIL_TIMER:
+        every = f"Checked every {config.GMAIL_POLL_MINUTES} min"
+    else:
+        every = f"Checked when you open this page (at most every {config.GMAIL_POLL_MINUTES} min)"
+    last = gmail.last_result()
+    result = (f"<p>{pill('error') if last['error'] else ''} Last check {escape(last['at'])}: {escape(last['message'])}</p>"
+              if last["at"] else "")
+    if last.get("running_until", 0) > time.time():
+        result += "<p class=muted>Checking email now. Refresh in a moment.</p>"
+    again = " <a href='/gmail/login'>Reconnect Gmail</a>" if last["error"] else ""
+    return f"""<div class=card><h2 style="margin-top:0">Invoices from email</h2>
+<p>Connected to <b>{escape(st['email'] or '')}</b>. <span class=muted>{every}. Search: {escape(config.GMAIL_QUERY)}</span></p>{result}
+<form method=post action="/gmail/check" style="display:inline"><button class="btn pri">Check email now</button></form>
+<form method=post action="/gmail/disconnect" style="display:inline;margin-left:8px"><button class="btn no">Disconnect</button></form>{again}</div>"""
+
+
 # ------------------------------------------------------------------ inbox
 @app.get("/", response_class=HTMLResponse)
 def inbox():
+    if not GMAIL_TIMER:
+        gmail.check_if_due()
     rows = ""
     for it in pipeline.list_items():
         e = it.get("extracted") or {}
@@ -78,7 +195,7 @@ def inbox():
         rows += (f"<tr><td>{pill(it['status'])}</td><td><a href='/review/{it['id']}'>{escape(e.get('supplier_name', it['original_name']))}</a></td>"
                  f"<td>{escape(e.get('invoice_number', ''))}</td><td class=num>{total}</td><td class=muted>{escape(it['created_at'][:16].replace('T', ' '))}</td></tr>")
     rows = rows or "<tr><td colspan=5 class=muted>No invoices yet. Upload one above.</td></tr>"
-    return page("Inbox", f"""
+    return page("Inbox", f"""{gmail_card()}
 <div class=card><h2 style="margin-top:0">Drop in a supplier invoice</h2>
 <form action="/upload" method="post" enctype="multipart/form-data">
 <input type=file name=file accept="application/pdf" required> <button class="btn pri">Process invoice</button></form>
@@ -91,16 +208,17 @@ async def upload(file: UploadFile = File(...)):
     data = await file.read()
     if not data.startswith(b"%PDF"):
         raise HTTPException(400, "Please upload a PDF.")
-    item = pipeline.ingest(data, file.filename or "invoice.pdf")
+    item = pipeline.receive(data, file.filename or "invoice.pdf")
+    store.spawn(pipeline.process, item["id"])  # the AI read can take longer than Catalyst's 30 s request limit
     return RedirectResponse(f"/review/{item['id']}", status_code=303)
 
 
 @app.get("/pdf/{item_id}")
 def pdf(item_id: str):
-    p = pipeline.pdf_path(item_id)
-    if not p.exists() or not item_id.isalnum():
+    data = pipeline.pdf_bytes(item_id)
+    if data is None:
         raise HTTPException(404)
-    return FileResponse(p, media_type="application/pdf")
+    return Response(data, media_type="application/pdf")
 
 
 @app.get("/review/{item_id}", response_class=HTMLResponse)
@@ -111,7 +229,13 @@ def review(item_id: str):
         raise HTTPException(404)
     if it["status"] == "error":
         return page("Error", f"<div class=card>{pill('error')} {escape(it.get('error', ''))}</div>")
+    if it["status"] == "processing":
+        return page("Processing", f"<meta http-equiv=refresh content=3><div class=card>{pill('processing')} "
+                    "Reading this invoice. This page refreshes by itself.</div>")
     e = it["extracted"]
+    src = it.get("source") or {}
+    came_from = (f"<p class=muted>Emailed by <b>{escape(src['from'])}</b><br>Subject: {escape(src['subject'])}</p>"
+                 if src.get("type") == "email" else "")
     lines = "".join(
         f"<tr><td>{escape(l['description'])}{' <span class=\"pill warn\">GST-free</span>' if l['gst_treatment'] == 'gst_free' else ''}</td>"
         f"<td class=num>{l['quantity']:g}</td><td class=num>${l['unit_price']:,.2f}</td><td class=num>${l['line_total']:,.2f}</td></tr>"
@@ -145,12 +269,13 @@ def review(item_id: str):
 <div class=grid><div>
 <div class=card><div class=muted>{escape(e['supplier_name'])} · ABN {escape(e.get('supplier_abn') or 'none')}</div>
 <div class=big>${e['total']:,.2f} <span class=muted style="font-size:15px;font-weight:400">inc GST · {escape(e['invoice_number'])} · {escape(e['invoice_date'])} → due {escape(e.get('due_date') or 'n/a')}</span></div>
-<p>{contact_txt}</p>{actions}</div>
+{came_from}<p>{contact_txt}</p>{actions}</div>
 <div class=card><h3 style="margin-top:0">Checks</h3><table>{checks}</table></div>
 <div class=card><h3 style="margin-top:0">Lines ({'GST-inclusive' if e['amounts_include_gst'] else 'GST-exclusive'})</h3>
 <table><tr><th>Description</th><th class=num>Qty</th><th class=num>Unit</th><th class=num>Amount</th></tr>{lines}</table>
 <table style="margin-top:10px;width:50%;margin-left:auto">{total_line}</table></div>
-</div><div><iframe src="/pdf/{item_id}"></iframe></div></div>""")
+</div><div><p style="margin-top:0"><a href="/pdf/{item_id}" target=_blank>Open the PDF in a new tab ↗</a></p>
+<iframe src="/pdf/{item_id}"></iframe></div></div>""")
 
 
 @app.post("/review/{item_id}/approve")

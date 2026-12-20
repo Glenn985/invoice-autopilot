@@ -3,13 +3,12 @@
 All money maths is Decimal; floats from the model are converted via str().
 """
 import hashlib
-import json
 import re
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from . import config
+from . import store
 from .schema import ExtractedInvoice
 
 CENT = Decimal("0.01")
@@ -141,10 +140,11 @@ def check_confidence(inv: ExtractedInvoice) -> Check:
 
 
 # ---------------------------------------------------------------- duplicates
+LEDGER_KEY = "ledger.json"
+
+
 def _ledger() -> dict:
-    if config.LEDGER_FILE.exists():
-        return json.loads(config.LEDGER_FILE.read_text())
-    return {"keys": {}, "hashes": {}}
+    return store.get_json(LEDGER_KEY, {"keys": {}, "hashes": {}})
 
 
 def dup_key(inv: ExtractedInvoice) -> str:
@@ -170,7 +170,7 @@ def record_in_ledger(inv: ExtractedInvoice, pdf_bytes: bytes, item_id: str) -> N
     led = _ledger()
     led["hashes"][hashlib.sha256(pdf_bytes).hexdigest()] = item_id
     led["keys"][dup_key(inv)] = item_id
-    config.LEDGER_FILE.write_text(json.dumps(led, indent=2))
+    store.put_json(LEDGER_KEY, led)
 
 
 # ---------------------------------------------------------------- run all

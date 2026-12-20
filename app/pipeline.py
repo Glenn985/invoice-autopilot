@@ -1,5 +1,6 @@
 """Inbox item lifecycle: received -> checked -> (approved -> in Xero) | rejected | blocked."""
 import json
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -7,7 +8,8 @@ from pathlib import Path
 
 import httpx
 
-from . import config, xero_auth
+from . import config, store, xero_auth
+from .abn_lookup import CHECK_NAMES, abn_checks
 from .extract import extract
 from .schema import ExtractedInvoice
 from .validate import Check, abn_digits, as_dicts, blocking, record_in_ledger, run_checks
@@ -20,26 +22,38 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def item_path(item_id: str) -> Path:
-    return config.INBOX_DIR / f"{item_id}.json"
+def _item_key(item_id: str) -> str:
+    return f"inbox/{item_id}.json"
 
 
-def pdf_path(item_id: str) -> Path:
-    return config.INBOX_DIR / f"{item_id}.pdf"
+def _pdf_key(item_id: str) -> str:
+    return f"inbox/{item_id}.pdf"
+
+
+def valid_id(item_id: str) -> bool:
+    return item_id.isalnum() and len(item_id) <= 32
 
 
 def load(item_id: str) -> dict:
-    return json.loads(item_path(item_id).read_text())
+    item = store.get_json(_item_key(item_id), {}) if valid_id(item_id) else {}
+    if not item:
+        raise FileNotFoundError(item_id)
+    return item
+
+
+def pdf_bytes(item_id: str) -> bytes | None:
+    return store.get().get_bytes(_pdf_key(item_id)) if valid_id(item_id) else None
 
 
 def save(item: dict) -> None:
     item["updated_at"] = _now()
-    item_path(item["id"]).write_text(json.dumps(item, indent=2, default=str))
+    store.put_json(_item_key(item["id"]), item)
 
 
 def list_items() -> list[dict]:
-    items = [json.loads(p.read_text()) for p in config.INBOX_DIR.glob("*.json") if not p.name.endswith(".meta.json")]
-    return sorted(items, key=lambda i: i.get("created_at", ""), reverse=True)
+    # .meta.json files are left over from older versions of the app
+    items = [store.get_json(k) for k in store.get().keys("inbox/") if k.endswith(".json") and not k.endswith(".meta.json")]
+    return sorted((i for i in items if i.get("id")), key=lambda i: i.get("created_at", ""), reverse=True)
 
 
 def _xero_ready() -> bool:
@@ -47,21 +61,41 @@ def _xero_ready() -> bool:
 
 
 # --------------------------------------------------------------------------- ingest
-def ingest(pdf_bytes: bytes, original_name: str) -> dict:
-    item_id = uuid.uuid4().hex[:10]
-    pdf_path(item_id).write_bytes(pdf_bytes)
-    (config.INBOX_DIR / f"{item_id}.meta.json").write_text(json.dumps({"original_name": original_name}))
-    item = {"id": item_id, "original_name": original_name, "created_at": _now(), "status": "processing"}
-    save(item)
+def ingest(pdf: bytes, original_name: str, source: dict | None = None) -> dict:
+    """Receive and check an invoice, all in one go (email intake, tests, command line)."""
+    return process(receive(pdf, original_name, source)["id"])
 
+
+def receive(pdf: bytes, original_name: str, source: dict | None = None) -> dict:
+    """Save the PDF and create the inbox item. Fast; the slow AI read happens in process()."""
+    item_id = uuid.uuid4().hex[:10]
+    store.get().put_bytes(_pdf_key(item_id), pdf)
+    item = {"id": item_id, "original_name": original_name, "created_at": _now(), "status": "processing",
+            "source": source or {"type": "upload"}}
+    save(item)
+    return item
+
+
+def _extract(pdf: bytes, item_id: str, original_name: str) -> ExtractedInvoice:
+    # The AI readers take a file path. The .meta.json lets MOCK_LLM find the sample's answer key.
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / f"{item_id}.pdf"
+        path.write_bytes(pdf)
+        path.with_suffix(".meta.json").write_text(json.dumps({"original_name": original_name}))
+        return extract(path)
+
+
+def process(item_id: str) -> dict:
+    item = load(item_id)
+    pdf = pdf_bytes(item_id)
     try:
-        inv = extract(pdf_path(item_id))
+        inv = _extract(pdf, item_id, item["original_name"])
     except Exception as e:  # noqa: BLE001
         item.update(status="error", error=f"Extraction failed: {e}")
         save(item)
         return item
 
-    checks = run_checks(inv, pdf_bytes, item_id)
+    checks = run_checks(inv, pdf, item_id) + abn_checks(inv)
     contact = None
     if _xero_ready():
         try:
@@ -128,16 +162,44 @@ def build_bill(inv: ExtractedInvoice, contact_id: str) -> dict:
     return bill
 
 
+def _recheck_abn(item: dict, inv: ExtractedInvoice) -> None:
+    """The register can change, or may have been unreachable when the invoice arrived."""
+    old = [c for c in item["checks"] if c["name"] in CHECK_NAMES]
+    new = as_dicts(abn_checks(inv))
+    if new == old:
+        return
+    item["checks"] = [c for c in item["checks"] if c["name"] not in CHECK_NAMES] + new
+    failed = [c for c in new if c["status"] == "fail"]
+    if failed:
+        item.update(status="blocked")
+    save(item)
+    if failed:
+        raise RuntimeError("Blocked: " + " ".join(c["detail"] for c in failed))
+    unseen = [c for c in new if c["status"] == "warn" and c not in old]
+    if unseen:
+        raise RuntimeError("Not sent to Xero yet. New warning: " + " ".join(c["detail"] for c in unseen)
+                           + " Go back, review it, and approve again if you are happy.")
+
+
 def approve(item_id: str, approver: str = "local-ui") -> dict:
     item = load(item_id)
     if item["status"] != "pending":
         raise RuntimeError(f"Item is {item['status']}, only pending items can be approved.")
     inv = ExtractedInvoice.model_validate(item["extracted"])
+    _recheck_abn(item, inv)
     xc = get_client()
 
     contact = item.get("contact") or {}
     if not contact.get("id"):
         found = xc.find_contact(inv.supplier_name, inv.supplier_abn)
+        if found and inv.supplier_abn and found.get("TaxNumber") \
+                and abn_digits(found["TaxNumber"]) != abn_digits(inv.supplier_abn):
+            # The check at ingest was skipped (e.g. Xero was unreachable), so do it here.
+            detail = f"Xero has ABN {found['TaxNumber']} for {found['Name']}, invoice shows {inv.supplier_abn}. Possible fraud or typo."
+            item.update(status="blocked")
+            item["checks"].append({"name": "Supplier ABN vs Xero", "status": "fail", "detail": detail})
+            save(item)
+            raise RuntimeError(detail)
         c = found or xc.create_contact(inv.supplier_name, inv.supplier_abn, inv.supplier_email)
         contact = {"id": c["ContactID"], "name": c["Name"], "matched": bool(found), "created": not found}
 
@@ -151,8 +213,9 @@ def approve(item_id: str, approver: str = "local-ui") -> dict:
 
     bill = xc.create_draft_bill(build_bill(inv, contact["id"]))
     fname = Path(item["original_name"]).name or f"{inv.invoice_number}.pdf"
-    xc.attach_pdf(bill["InvoiceID"], fname, pdf_path(item_id).read_bytes())
-    record_in_ledger(inv, pdf_path(item_id).read_bytes(), item_id)
+    pdf = pdf_bytes(item_id)
+    xc.attach_pdf(bill["InvoiceID"], fname, pdf)
+    record_in_ledger(inv, pdf, item_id)
 
     note = None
     if "Total" in bill and abs(Decimal(str(bill["Total"])) - Decimal(str(inv.total))) > Decimal("0.01"):

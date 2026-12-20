@@ -2,25 +2,23 @@
 
 - Access tokens live 30 minutes; we refresh 2 minutes early.
 - Xero ROTATES refresh tokens: every refresh returns a new one and the old one
-  dies, so we persist the new token immediately (atomic write, chmod 600).
+  dies, so we persist the new token immediately.
+- Tokens are kept in app/store.py, so every copy of the app (Catalyst may run several) shares them.
 """
-import json
-import os
-import secrets
 import threading
 import time
 from urllib.parse import urlencode
 
 import httpx
 
-from . import config
+from . import config, security, store
 
 AUTHORIZE_URL = "https://login.xero.com/identity/connect/authorize"
 TOKEN_URL = "https://identity.xero.com/connect/token"
 CONNECTIONS_URL = "https://api.xero.com/connections"
 
+TOKENS_KEY = "tokens.json"
 _lock = threading.Lock()
-_pending_states: dict[str, float] = {}
 
 
 class NotConnected(Exception):
@@ -28,23 +26,17 @@ class NotConnected(Exception):
 
 
 def _load() -> dict:
-    if not config.TOKENS_FILE.exists():
-        return {}
-    return json.loads(config.TOKENS_FILE.read_text())
+    return store.get_json(TOKENS_KEY)
 
 
 def _save(data: dict) -> None:
-    tmp = config.TOKENS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, config.TOKENS_FILE)
+    store.put_json(TOKENS_KEY, data)
 
 
 def authorize_url() -> str:
     if not config.XERO_CLIENT_ID:
         raise RuntimeError("XERO_CLIENT_ID missing from .env")
-    state = secrets.token_urlsafe(24)
-    _pending_states[state] = time.time()
+    state = security.new_state("xero")
     return AUTHORIZE_URL + "?" + urlencode({
         "response_type": "code",
         "client_id": config.XERO_CLIENT_ID,
@@ -69,8 +61,7 @@ def _token_request(form: dict) -> dict:
 
 
 def handle_callback(code: str, state: str) -> dict:
-    issued = _pending_states.pop(state, None)
-    if issued is None or time.time() - issued > 600:
+    if not security.check_state(state, "xero"):
         raise RuntimeError("Invalid or expired OAuth state. Start again from /login.")
     tok = _token_request({
         "grant_type": "authorization_code",
@@ -109,10 +100,18 @@ def get_session() -> tuple[str, str]:
         if not data.get("refresh_token"):
             raise NotConnected("Not connected to Xero. Visit /login.")
         if time.time() > data["expires_at"] - 120:
-            tok = _token_request({
-                "grant_type": "refresh_token",
-                "refresh_token": data["refresh_token"],
-            })
+            try:
+                tok = _token_request({
+                    "grant_type": "refresh_token",
+                    "refresh_token": data["refresh_token"],
+                })
+            except RuntimeError:
+                # Another copy of the app may have refreshed first, which kills our old refresh
+                # token. If the stored tokens changed meanwhile, use theirs.
+                latest = _load()
+                if latest.get("refresh_token") and latest["refresh_token"] != data["refresh_token"]:
+                    return latest["access_token"], latest["tenant_id"]
+                raise
             data.update(tok)  # includes the NEW refresh_token
             _save(data)
         return data["access_token"], data["tenant_id"]
@@ -131,5 +130,4 @@ def status() -> dict:
 
 def disconnect() -> None:
     with _lock:
-        if config.TOKENS_FILE.exists():
-            config.TOKENS_FILE.unlink()
+        store.get().delete(TOKENS_KEY)
